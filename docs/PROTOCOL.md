@@ -3,18 +3,23 @@
 ## SIP Signaling (`SipClient` / `SipMessage`)
 
 - **Methods Handled**:
-  - Outbound: `REGISTER`, `INVITE`, `ACK`, `CANCEL`, `BYE`, `INFO`
-  - Inbound: `INVITE`, `re-INVITE`, `ACK`, `CANCEL`, `BYE`, `OPTIONS` (`200 OK`), `NOTIFY` (`200 OK`), `INFO` (`200 OK`)
+  - Outbound: `REGISTER`, `INVITE`, `ACK`, `CANCEL`, `BYE`, `INFO`, `MESSAGE`
+  - Inbound: `INVITE`, `re-INVITE`, `ACK`, `CANCEL`, `BYE`, `OPTIONS` (`200 OK`), `NOTIFY` (`200 OK`), `INFO` (`200 OK`), `MESSAGE` (`200 OK`, or `403 Forbidden` in Outgoing Only mode)
 - **Compact Headers**: Expands RFC 3261 compact forms (`v`, `f`, `t`, `i`, `m`, `c`, `l`, `k`, `e`, `s`) on parse.
 - **TCP/TLS Stream Framing**: Parses header terminator `\r\n\r\n` (ignoring leading `\r\n` keep-alives) and reads exact `Content-Length` bytes for the SDP/message body.
 - **Authentication (`SipAuth`)**: Supports `WWW-Authenticate` (`401`) and `Proxy-Authenticate` (`407`) Digest challenges with `MD5`, `MD5-SESS`, `SHA-256`, and `qop=auth`.
 
 ## Registration Modes
 
-| Mode | `REGISTER` Sent | Periodic Refresh & CRLF Keep-Alive | Incoming `INVITE` | Idle Socket |
+| Mode | `REGISTER` Sent | Periodic Refresh & CRLF Keep-Alive | Incoming `INVITE` / `MESSAGE` | Idle Socket |
 | :--- | :--- | :--- | :--- | :--- |
-| Standard | Yes (`Expires` configurable, refreshed at 75%) | Yes | Rings & answers via `SipService` / `Telecom` | Open |
-| Outgoing Only | No (`Expires: 0` sent if switching from registered) | Disabled | Rejected with `486 Busy Here` | Closed |
+| Standard | Yes (`Expires` configurable, refreshed at 75%) | Yes | Accepted (`INVITE` rings; `MESSAGE` replies `200 OK`) | Open |
+| Outgoing Only | No (`Expires: 0` sent if switching from registered) | Disabled | Rejected (`486 Busy Here` / `403 Forbidden`) | Closed |
+
+## SIP Messaging (RFC 3428)
+
+- **Outbound**: `SipClient.sendSms()` transmits a `MESSAGE` request (`Content-Type: text/plain; charset=utf-8`), handles `401`/`407` Digest authentication challenges, marks delivery success on `2xx` (`10s` transaction timeout otherwise), and closes the temporary socket in Outgoing Only mode once complete.
+- **Inbound**: Unsolicited `MESSAGE` requests with `text/*` (or empty `Content-Type` and non-empty body) reply `200 OK` and persist to `SmsRecord` history with a notification on `tinysip_sms`.
 
 ## SDP & Media (`Sdp` / `RtpSession` / `G711`)
 

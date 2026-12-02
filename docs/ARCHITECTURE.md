@@ -7,8 +7,9 @@ TinySip is structured as four decoupled layers using only Android SDK classes (`
 ```text
 app/src/main/java/com/tinysip/dialer/
 ├── model/
-│   ├── SipAccount.java          # Account config persisted in SharedPreferences
+│   ├── SipAccount.java          # Multi-account config + automatic legacy migration
 │   ├── SipContact.java          # Contact model + local SIP contact persistence
+│   ├── SmsRecord.java           # Base64-encoded RFC 3428 SMS history store
 │   ├── ContactsHelper.java      # ContactsContract Phone/SIP loader (regex-free)
 │   └── CallRecord.java          # Lightweight pipe-delimited call log (max 25)
 ├── sip/
@@ -22,13 +23,13 @@ app/src/main/java/com/tinysip/dialer/
 │   ├── G711.java                # ITU-T u-law / A-law encoder + 512B decode LUTs
 │   └── RtpSession.java          # Full-duplex AudioRecord / AudioTrack RTP loop
 ├── service/
-│   ├── SipService.java          # Foreground service, audio focus, wake/wifi locks
+│   ├── SipService.java          # Multi-slot foreground service, audio/wake/wifi locks
 │   ├── TelecomHelper.java       # PhoneAccount registration & Telecom bridge
 │   └── SipConnectionService.java# Android ConnectionService for stock InCallUI
 └── ui/
     ├── DialpadView.java         # Material You tonal pill T9 keypad
-    ├── MainActivity.java        # Recents / Contacts / Keypad + In-Call screen
-    └── SettingsActivity.java    # Grouped account credentials & advanced card
+    ├── MainActivity.java        # Recents / Contacts / Messages / Keypad + In-Call screen
+    └── SettingsActivity.java    # Multi-account list manager & account editor
 ```
 
 ## Concurrency & Resource Model

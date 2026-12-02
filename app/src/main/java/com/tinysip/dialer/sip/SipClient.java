@@ -7,8 +7,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -38,11 +40,13 @@ public final class SipClient implements SipTransport.Listener {
     public interface Listener {
         void onRegistrationChanged(RegState state, String detail);
         void onCallStateChanged(CallState state, String peerDisplay, String peerUri, String detail);
+        void onSmsReceived(String peerDisplay, String peerUri, String body);
+        void onSmsStatusChanged(long smsId, boolean delivered, String detail);
         void onLog(String line);
     }
 
     private static final String USER_AGENT = "TinySip/1.0";
-    private static final String ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO";
+    private static final String ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, MESSAGE";
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Listener listener;
@@ -69,6 +73,17 @@ public final class SipClient implements SipTransport.Listener {
     // Active call dialog state
     private CallDialog call;
     private RtpSession rtpSession;
+    private final Map<String, PendingSms> pendingSms = new HashMap<>();
+
+    private static final class PendingSms {
+        long smsId;
+        String callId;
+        String localTag;
+        String targetUri;
+        String body;
+        int cseq = 1;
+        int authRetries = 0;
+    }
 
     private static final class CallDialog {
         String callId;
@@ -339,6 +354,44 @@ public final class SipClient implements SipTransport.Listener {
         }
     }
 
+    public synchronized void sendSms(SipAccount acc, long smsId, String rawTarget, String body) {
+        if (acc == null || !acc.isConfigured()) {
+            listener.onSmsStatusChanged(smsId, false, "Configure SIP account first");
+            return;
+        }
+        if (rawTarget == null || rawTarget.trim().isEmpty() || body == null || body.isEmpty()) {
+            listener.onSmsStatusChanged(smsId, false, "Empty recipient or message");
+            return;
+        }
+        this.account = acc;
+        final PendingSms p = new PendingSms();
+        p.smsId = smsId;
+        p.callId = randomHex(16) + "@" + acc.server;
+        p.localTag = randomHex(8);
+        p.targetUri = normalizeTargetUri(rawTarget, acc);
+        p.body = body;
+
+        postTask(() -> {
+            pendingSms.put(p.callId, p);
+            try {
+                ensureTransport();
+                sendSipSms(p, null, false);
+                scheduler.schedule(() -> {
+                    PendingSms timedOut = pendingSms.remove(p.callId);
+                    if (timedOut != null) {
+                        listener.onSmsStatusChanged(timedOut.smsId, false, "Timeout");
+                        maybeCloseIdleOutgoingTransport();
+                    }
+                }, 10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                pendingSms.remove(p.callId);
+                log("SMS error: " + e.getMessage());
+                listener.onSmsStatusChanged(p.smsId, false, e.getMessage());
+                maybeCloseIdleOutgoingTransport();
+            }
+        });
+    }
+
     public synchronized void shutdown() {
         closed = true;
         if (rtpSession != null) {
@@ -449,6 +502,23 @@ public final class SipClient implements SipTransport.Listener {
             return;
         }
 
+        if ("MESSAGE".equals(method)) {
+            if (account != null && account.outgoingOnly) {
+                sendQuietly(buildResponseFromRequest(req, 403, "Forbidden", randomHex(6)), req);
+                return;
+            }
+            sendQuietly(buildResponseFromRequest(req, 200, "OK", randomHex(6)), req);
+            String ct = req.getHeader("content-type");
+            boolean isText = (ct == null || ct.trim().isEmpty()
+                    || ct.toLowerCase(Locale.US).startsWith("text/"));
+            if (isText && req.body != null && !req.body.trim().isEmpty()) {
+                String disp = SipMessage.extractDisplayOrUser(req.getHeader("from"));
+                String uri = SipMessage.extractAngleUri(req.getHeader("from"));
+                listener.onSmsReceived(disp, uri != null ? uri : disp, req.body);
+            }
+            return;
+        }
+
         sendQuietly(buildResponseFromRequest(req, 501, "Not Implemented", randomHex(6)), req);
     }
 
@@ -528,6 +598,79 @@ public final class SipClient implements SipTransport.Listener {
             handleRegisterResponse(res);
         } else if ("INVITE".equals(cseqMethod)) {
             handleInviteResponse(res);
+        } else if ("MESSAGE".equals(cseqMethod)) {
+            handleMessageResponse(res);
+        }
+    }
+
+    private void handleMessageResponse(SipMessage res) {
+        PendingSms p = pendingSms.get(res.getCallId());
+        if (p == null) return;
+        int code = res.statusCode;
+        if (code == 100) return;
+
+        if (code == 401 || code == 407) {
+            if (p.authRetries >= 2) {
+                pendingSms.remove(p.callId);
+                listener.onSmsStatusChanged(p.smsId, false, "Auth failed (" + code + ")");
+                maybeCloseIdleOutgoingTransport();
+                return;
+            }
+            p.authRetries++;
+            boolean proxy = (code == 407);
+            String challenge = res.getHeader(proxy ? "proxy-authenticate" : "www-authenticate");
+            String auth = SipAuth.buildAuthorization(
+                    challenge, "MESSAGE", p.targetUri,
+                    account.getEffectiveAuthUser(), account.password, randomHex(8));
+            if (auth == null) {
+                pendingSms.remove(p.callId);
+                listener.onSmsStatusChanged(p.smsId, false, "Unsupported auth");
+                maybeCloseIdleOutgoingTransport();
+                return;
+            }
+            p.cseq++;
+            try {
+                sendSipSms(p, auth, proxy);
+            } catch (Exception e) {
+                pendingSms.remove(p.callId);
+                listener.onSmsStatusChanged(p.smsId, false, e.getMessage());
+                maybeCloseIdleOutgoingTransport();
+            }
+            return;
+        }
+
+        pendingSms.remove(p.callId);
+        if (code >= 200 && code < 300) {
+            listener.onSmsStatusChanged(p.smsId, true, code + " " + res.reasonPhrase);
+        } else {
+            listener.onSmsStatusChanged(p.smsId, false, code + " " + res.reasonPhrase);
+        }
+        maybeCloseIdleOutgoingTransport();
+    }
+
+    private void sendSipSms(PendingSms p, String authHeader, boolean proxyAuth) throws Exception {
+        SipMessage msg = SipMessage.newRequest("MESSAGE", p.targetUri);
+        msg.addHeader("Via", buildViaHeader());
+        msg.setHeader("Max-Forwards", "70");
+        msg.setHeader("From", buildLocalAddressHeader(p.localTag));
+        msg.setHeader("To", "<" + p.targetUri + ">");
+        msg.setHeader("Call-ID", p.callId);
+        msg.setHeader("CSeq", p.cseq + " MESSAGE");
+        msg.setHeader("User-Agent", USER_AGENT);
+        if (authHeader != null) {
+            msg.setHeader(proxyAuth ? "Proxy-Authorization" : "Authorization", authHeader);
+        }
+        msg.setHeader("Content-Type", "text/plain; charset=utf-8");
+        msg.body = p.body;
+        sendSip(msg, null);
+    }
+
+    private void maybeCloseIdleOutgoingTransport() {
+        if (account != null && account.outgoingOnly
+                && regState == RegState.OUTGOING_ONLY
+                && callState == CallState.IDLE
+                && pendingSms.isEmpty()) {
+            closeTransport();
         }
     }
 

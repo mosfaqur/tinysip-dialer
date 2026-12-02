@@ -49,6 +49,7 @@ import com.tinysip.dialer.model.CallRecord;
 import com.tinysip.dialer.model.ContactsHelper;
 import com.tinysip.dialer.model.SipAccount;
 import com.tinysip.dialer.model.SipContact;
+import com.tinysip.dialer.model.SmsRecord;
 import com.tinysip.dialer.service.SipService;
 import com.tinysip.dialer.sip.SipClient;
 
@@ -64,10 +65,13 @@ import java.util.concurrent.Executors;
  * Google Pixel Phone (Material You Dark) native SIP dialer UI with Contacts.
  */
 public final class MainActivity extends Activity implements SipService.UiCallback {
+    public static final String EXTRA_SMS_PEER = "sms_peer";
+    public static final String EXTRA_SMS_ACCOUNT_ID = "sms_account_id";
     private static final int REQ_PERMISSIONS = 101;
     private static final int TAB_RECENTS = 0;
     private static final int TAB_CONTACTS = 1;
-    private static final int TAB_KEYPAD = 2;
+    private static final int TAB_MESSAGES = 2;
+    private static final int TAB_KEYPAD = 3;
 
     // Material You Dark palette (Google Pixel Phone)
     private static final int BG_CANVAS = 0xFF111318;
@@ -97,6 +101,7 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
     private EditText etNumber;
     private ImageButton btnKbd;
     private ImageButton btnBackspace;
+    private TextView tvDialLineChip;
     private DialpadView dialpad;
     private LinearLayout bottomBar;
 
@@ -115,12 +120,28 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
     private volatile boolean contactsLoaded = false;
     private volatile boolean contactsLoading = false;
 
+    private LinearLayout messagesPage;
+    private LinearLayout smsThreadsView;
+    private TextView tvSmsEmpty;
+    private LinearLayout smsThreadsList;
+    private LinearLayout smsChatView;
+    private TextView tvChatPeerName;
+    private TextView tvChatPeerSub;
+    private ScrollView smsChatScroll;
+    private LinearLayout smsChatMessages;
+    private EditText etSmsInput;
+    private String activeSmsPeer = "";
+    private String activeSmsAccountId = "";
+
     private FrameLayout tabRecentsPill;
     private ImageView tabRecentsIcon;
     private TextView tabRecentsLabel;
     private FrameLayout tabContactsPill;
     private ImageView tabContactsIcon;
     private TextView tabContactsLabel;
+    private FrameLayout tabMessagesPill;
+    private ImageView tabMessagesIcon;
+    private TextView tabMessagesLabel;
     private FrameLayout tabKeypadPill;
     private ImageView tabKeypadIcon;
     private TextView tabKeypadLabel;
@@ -219,6 +240,10 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
             contactsPermCard.setVisibility(ContactsHelper.hasPermission(this) ? View.GONE : View.VISIBLE);
             if (!contactsLoaded) loadContactsAsync(false);
         }
+        if (activeTab == TAB_MESSAGES) {
+            if (!activeSmsPeer.isEmpty()) renderSmsChat();
+            else renderSmsThreads();
+        }
     }
 
     @Override
@@ -237,13 +262,33 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
     }
 
     private void handleDialIntent(Intent intent) {
-        if (intent == null || intent.getData() == null) return;
+        if (intent == null) return;
+        String smsPeer = intent.getStringExtra(EXTRA_SMS_PEER);
+        if (smsPeer != null && !smsPeer.trim().isEmpty()) {
+            String accId = intent.getStringExtra(EXTRA_SMS_ACCOUNT_ID);
+            intent.removeExtra(EXTRA_SMS_PEER);
+            intent.removeExtra(EXTRA_SMS_ACCOUNT_ID);
+            openSmsChat(smsPeer.trim(), accId != null ? accId : "");
+            return;
+        }
+        if (intent.getData() == null) return;
         String uri = intent.getData().toString();
         if ((uri.startsWith("sip:") || uri.startsWith("sips:")) && etNumber != null) {
             etNumber.setText(uri);
             etNumber.setSelection(uri.length());
             switchTab(TAB_KEYPAD);
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (currentCallState == SipClient.CallState.IDLE
+                && activeTab == TAB_MESSAGES
+                && !activeSmsPeer.isEmpty()) {
+            closeSmsChat();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -301,6 +346,10 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         tvStatus.setEllipsize(TextUtils.TruncateAt.END);
         tvStatus.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         tvStatus.setOnClickListener(v -> toggleRegisterOrSetup());
+        tvStatus.setOnLongClickListener(v -> {
+            showAccountSwitcherDialog();
+            return true;
+        });
         headerPill.addView(tvStatus);
 
         headerPill.addView(makeHeaderIconBtn(R.drawable.ic_terminal, "SIP Log", v -> showLogsDialog()));
@@ -371,6 +420,23 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         keypadSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1f));
         keypadCol.addView(keypadSpacer);
 
+        tvDialLineChip = new TextView(this);
+        tvDialLineChip.setTextColor(ACCENT_BLUE);
+        tvDialLineChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvDialLineChip.setGravity(Gravity.CENTER);
+        tvDialLineChip.setSingleLine(true);
+        tvDialLineChip.setEllipsize(TextUtils.TruncateAt.END);
+        tvDialLineChip.setBackground(ripplePill(BG_SURFACE, 28));
+        tvDialLineChip.setPadding(dp(14), dp(5), dp(14), dp(5));
+        tvDialLineChip.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dlcLp.gravity = Gravity.CENTER_HORIZONTAL;
+        dlcLp.bottomMargin = dp(8);
+        tvDialLineChip.setLayoutParams(dlcLp);
+        tvDialLineChip.setOnClickListener(v -> showAccountSwitcherDialog());
+        keypadCol.addView(tvDialLineChip);
+
         dialpad = new DialpadView(this, false);
         LinearLayout.LayoutParams dpLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -400,6 +466,10 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         cbLp.gravity = Gravity.CENTER;
         btnCall.setLayoutParams(cbLp);
         btnCall.setOnClickListener(v -> initiateCall());
+        btnCall.setOnLongClickListener(v -> {
+            initiateCallWithChooser();
+            return true;
+        });
         callBtnRow.addView(btnCall);
 
         keypadCol.addView(callBtnRow);
@@ -557,9 +627,173 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         contactsPage.addView(contactsListView);
         pageHost.addView(contactsPage);
 
+        // --- MESSAGES PAGE (SIP SMS / RFC 3428) ---
+        messagesPage = new LinearLayout(this);
+        messagesPage.setOrientation(LinearLayout.VERTICAL);
+        messagesPage.setVisibility(View.GONE);
+
+        // 1) Threads list view
+        smsThreadsView = new LinearLayout(this);
+        smsThreadsView.setOrientation(LinearLayout.VERTICAL);
+        smsThreadsView.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout smsHdr = new LinearLayout(this);
+        smsHdr.setOrientation(LinearLayout.HORIZONTAL);
+        smsHdr.setGravity(Gravity.CENTER_VERTICAL);
+        smsHdr.setPadding(dp(18), dp(10), dp(14), dp(8));
+
+        TextView tvSmsTitle = new TextView(this);
+        tvSmsTitle.setText("Messages");
+        tvSmsTitle.setTextColor(TEXT_PRIMARY);
+        tvSmsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        tvSmsTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvSmsTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        smsHdr.addView(tvSmsTitle);
+
+        TextView tvSmsClear = new TextView(this);
+        tvSmsClear.setText("Clear");
+        tvSmsClear.setTextColor(ACCENT_BLUE);
+        tvSmsClear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvSmsClear.setPadding(dp(10), dp(6), dp(10), dp(6));
+        tvSmsClear.setOnClickListener(v -> {
+            if (SmsRecord.getThreads(this).isEmpty()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Clear messages?")
+                    .setMessage("Delete all SIP message history?")
+                    .setPositiveButton("Clear", (d, w) -> {
+                        SmsRecord.clearAll(this);
+                        renderSmsThreads();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        smsHdr.addView(tvSmsClear);
+
+        ImageButton btnNewSms = makeIconBtn(R.drawable.ic_add, 40, 20, ACCENT_BLUE, v -> showNewMessageDialog());
+        btnNewSms.setBackground(rippleCircle(BG_TONAL));
+        btnNewSms.setContentDescription("New SIP Message");
+        smsHdr.addView(btnNewSms);
+        smsThreadsView.addView(smsHdr);
+
+        tvSmsEmpty = new TextView(this);
+        tvSmsEmpty.setText("No SIP messages yet — tap + to start a chat");
+        tvSmsEmpty.setTextColor(TEXT_MUTED);
+        tvSmsEmpty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvSmsEmpty.setGravity(Gravity.CENTER);
+        tvSmsEmpty.setPadding(dp(24), dp(64), dp(24), 0);
+        smsThreadsView.addView(tvSmsEmpty);
+
+        ScrollView smsThreadScroll = new ScrollView(this);
+        smsThreadScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        smsThreadsList = new LinearLayout(this);
+        smsThreadsList.setOrientation(LinearLayout.VERTICAL);
+        smsThreadScroll.addView(smsThreadsList);
+        smsThreadsView.addView(smsThreadScroll);
+        messagesPage.addView(smsThreadsView);
+
+        // 2) Active chat conversation view
+        smsChatView = new LinearLayout(this);
+        smsChatView.setOrientation(LinearLayout.VERTICAL);
+        smsChatView.setVisibility(View.GONE);
+        smsChatView.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout chatHdr = new LinearLayout(this);
+        chatHdr.setOrientation(LinearLayout.HORIZONTAL);
+        chatHdr.setGravity(Gravity.CENTER_VERTICAL);
+        chatHdr.setBackgroundColor(BG_SURFACE);
+        chatHdr.setPadding(dp(8), dp(8), dp(12), dp(8));
+
+        TextView btnBackChat = new TextView(this);
+        btnBackChat.setText("←");
+        btnBackChat.setTextColor(TEXT_PRIMARY);
+        btnBackChat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        btnBackChat.setGravity(Gravity.CENTER);
+        btnBackChat.setBackground(rippleCircle(Color.TRANSPARENT));
+        LinearLayout.LayoutParams bkLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        bkLp.rightMargin = dp(4);
+        btnBackChat.setLayoutParams(bkLp);
+        btnBackChat.setOnClickListener(v -> closeSmsChat());
+        chatHdr.addView(btnBackChat);
+
+        LinearLayout chatPeerCol = new LinearLayout(this);
+        chatPeerCol.setOrientation(LinearLayout.VERTICAL);
+        chatPeerCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        chatPeerCol.setOnClickListener(v -> showChatLinePicker());
+
+        tvChatPeerName = new TextView(this);
+        tvChatPeerName.setTextColor(TEXT_PRIMARY);
+        tvChatPeerName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        tvChatPeerName.setTypeface(Typeface.DEFAULT_BOLD);
+        tvChatPeerName.setSingleLine(true);
+        tvChatPeerName.setEllipsize(TextUtils.TruncateAt.END);
+        chatPeerCol.addView(tvChatPeerName);
+
+        tvChatPeerSub = new TextView(this);
+        tvChatPeerSub.setTextColor(TEXT_MUTED);
+        tvChatPeerSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvChatPeerSub.setSingleLine(true);
+        tvChatPeerSub.setEllipsize(TextUtils.TruncateAt.END);
+        chatPeerCol.addView(tvChatPeerSub);
+        chatHdr.addView(chatPeerCol);
+
+        ImageButton btnChatCall = makeIconBtn(R.drawable.ic_phone, 40, 20, CALL_GREEN, v -> {
+            if (!activeSmsPeer.isEmpty()) dialDirect(activeSmsPeer);
+        });
+        btnChatCall.setContentDescription("Call");
+        chatHdr.addView(btnChatCall);
+        smsChatView.addView(chatHdr);
+
+        smsChatScroll = new ScrollView(this);
+        smsChatScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        smsChatMessages = new LinearLayout(this);
+        smsChatMessages.setOrientation(LinearLayout.VERTICAL);
+        smsChatMessages.setPadding(dp(12), dp(10), dp(12), dp(10));
+        smsChatScroll.addView(smsChatMessages);
+        smsChatView.addView(smsChatScroll);
+
+        LinearLayout composeBar = new LinearLayout(this);
+        composeBar.setOrientation(LinearLayout.HORIZONTAL);
+        composeBar.setGravity(Gravity.BOTTOM);
+        composeBar.setPadding(dp(12), dp(6), dp(12), dp(10));
+
+        LinearLayout composePill = new LinearLayout(this);
+        composePill.setOrientation(LinearLayout.HORIZONTAL);
+        composePill.setGravity(Gravity.CENTER_VERTICAL);
+        composePill.setBackground(roundRect(BG_TONAL, 24, 0));
+        composePill.setPadding(dp(16), dp(6), dp(16), dp(6));
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cpLp.rightMargin = dp(8);
+        composePill.setLayoutParams(cpLp);
+
+        etSmsInput = new EditText(this);
+        etSmsInput.setHint("SIP message");
+        etSmsInput.setHintTextColor(TEXT_MUTED);
+        etSmsInput.setTextColor(TEXT_PRIMARY);
+        etSmsInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        etSmsInput.setBackground(null);
+        etSmsInput.setMaxLines(4);
+        etSmsInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        etSmsInput.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        composePill.addView(etSmsInput);
+        composeBar.addView(composePill);
+
+        ImageButton btnSendSms = makeIconBtn(R.drawable.ic_send, 46, 20, ACCENT_ON_PILL, v -> sendCurrentSms());
+        btnSendSms.setBackground(rippleCircle(ACCENT_PILL));
+        btnSendSms.setContentDescription("Send");
+        composeBar.addView(btnSendSms);
+
+        smsChatView.addView(composeBar);
+        messagesPage.addView(smsChatView);
+        pageHost.addView(messagesPage);
+
         idleShell.addView(pageHost);
 
-        // --- PIXEL BOTTOM NAVIGATION BAR (Recents | Contacts | Keypad) ---
+        // --- PIXEL BOTTOM NAVIGATION BAR (Recents | Contacts | Messages | Keypad) ---
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -577,6 +811,11 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         tabContactsIcon = (ImageView) tabContactsPill.getChildAt(0);
         tabContactsLabel = (TextView) tabContacts.getChildAt(1);
 
+        LinearLayout tabMessages = makePixelNavTab(R.drawable.ic_chat, "Messages", v -> switchTab(TAB_MESSAGES));
+        tabMessagesPill = (FrameLayout) tabMessages.getChildAt(0);
+        tabMessagesIcon = (ImageView) tabMessagesPill.getChildAt(0);
+        tabMessagesLabel = (TextView) tabMessages.getChildAt(1);
+
         LinearLayout tabKeypad = makePixelNavTab(R.drawable.ic_dialpad, "Keypad", v -> switchTab(TAB_KEYPAD));
         tabKeypadPill = (FrameLayout) tabKeypad.getChildAt(0);
         tabKeypadIcon = (ImageView) tabKeypadPill.getChildAt(0);
@@ -584,6 +823,7 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
 
         bottomBar.addView(tabRecents);
         bottomBar.addView(tabContacts);
+        bottomBar.addView(tabMessages);
         bottomBar.addView(tabKeypad);
         idleShell.addView(bottomBar);
 
@@ -764,6 +1004,9 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         } else if (imeOpen && activeTab == TAB_KEYPAD && btnKbd != null) {
             btnKbd.setColorFilter(ACCENT_BLUE);
         }
+        if (imeOpen && activeTab == TAB_MESSAGES && !activeSmsPeer.isEmpty() && smsChatScroll != null) {
+            smsChatScroll.post(() -> smsChatScroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
 
     private void switchTab(int tab) {
@@ -771,15 +1014,23 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         keypadPage.setVisibility(tab == TAB_KEYPAD ? View.VISIBLE : View.GONE);
         recentsPage.setVisibility(tab == TAB_RECENTS ? View.VISIBLE : View.GONE);
         contactsPage.setVisibility(tab == TAB_CONTACTS ? View.VISIBLE : View.GONE);
+        if (messagesPage != null) {
+            messagesPage.setVisibility(tab == TAB_MESSAGES ? View.VISIBLE : View.GONE);
+        }
 
         styleNavTab(tabRecentsPill, tabRecentsIcon, tabRecentsLabel, tab == TAB_RECENTS);
         styleNavTab(tabContactsPill, tabContactsIcon, tabContactsLabel, tab == TAB_CONTACTS);
+        styleNavTab(tabMessagesPill, tabMessagesIcon, tabMessagesLabel, tab == TAB_MESSAGES);
         styleNavTab(tabKeypadPill, tabKeypadIcon, tabKeypadLabel, tab == TAB_KEYPAD);
 
         if (tab != TAB_KEYPAD && softKeyboardMode) {
             softKeyboardMode = false;
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(etNumber.getWindowToken(), 0);
+        }
+        if (tab != TAB_MESSAGES && etSmsInput != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(etSmsInput.getWindowToken(), 0);
         }
 
         if (tab == TAB_RECENTS) populateRecents();
@@ -789,6 +1040,13 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
                 loadContactsAsync(false);
             } else {
                 renderContacts(etContactSearch != null ? etContactSearch.getText().toString() : "");
+            }
+        }
+        if (tab == TAB_MESSAGES) {
+            if (!activeSmsPeer.isEmpty()) {
+                renderSmsChat();
+            } else {
+                renderSmsThreads();
             }
         }
     }
@@ -858,6 +1116,7 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         GradientDrawable avatarBg;
         TextView nameTv;
         TextView numTv;
+        ImageButton msgBtn;
         ImageButton dialBtn;
         SipContact bound;
     }
@@ -927,6 +1186,11 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
                 h.numTv.setEllipsize(TextUtils.TruncateAt.END);
                 info.addView(h.numTv);
                 row.addView(info);
+
+                h.msgBtn = makeIconBtn(R.drawable.ic_chat, 40, 18, ACCENT_BLUE, v -> {
+                    if (h.bound != null) openSmsChat(h.bound.target);
+                });
+                row.addView(h.msgBtn);
 
                 h.dialBtn = makeIconBtn(R.drawable.ic_phone, 44, 20, CALL_GREEN, v -> {
                     if (h.bound != null) dialDirect(h.bound.target);
@@ -1102,6 +1366,33 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         }
     }
 
+    private void initiateCallWithChooser() {
+        String target = etNumber.getText().toString().trim();
+        if (target.isEmpty() || sipService == null) {
+            initiateCall();
+            return;
+        }
+        final List<SipService.AccountStatus> lines = sipService.getAccountStatuses();
+        if (lines.size() <= 1) {
+            dialDirect(target);
+            return;
+        }
+        if (!hasMicPermission()) {
+            requestRequiredPermissions();
+            Toast.makeText(this, "Grant microphone permission to call", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[lines.size()];
+        for (int i = 0; i < lines.size(); i++) {
+            labels[i] = lines.get(i).label;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Call " + target + " from")
+                .setItems(labels, (d, which) -> sipService.makeCall(lines.get(which).id, target))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private void toggleKeyboardMode() {
         softKeyboardMode = !softKeyboardMode;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1119,6 +1410,11 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
 
     private void toggleRegisterOrSetup() {
         if (sipService == null) return;
+        List<SipService.AccountStatus> statuses = sipService.getAccountStatuses();
+        if (statuses.size() > 1) {
+            showAccountSwitcherDialog();
+            return;
+        }
         if (!SipAccount.load(this).isConfigured() || currentRegState == SipClient.RegState.OUTGOING_ONLY) {
             startActivity(new Intent(this, SettingsActivity.class));
             return;
@@ -1128,6 +1424,35 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         } else {
             sipService.reloadAndRegister();
         }
+    }
+
+    private void showAccountSwitcherDialog() {
+        if (sipService == null) {
+            startActivity(new Intent(this, SettingsActivity.class));
+            return;
+        }
+        final List<SipService.AccountStatus> list = sipService.getAccountStatuses();
+        if (list.isEmpty()) {
+            startActivity(new Intent(this, SettingsActivity.class));
+            return;
+        }
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            SipService.AccountStatus s = list.get(i);
+            String stateTag = s.regState == SipClient.RegState.REGISTERED ? "Online"
+                    : (s.regState == SipClient.RegState.OUTGOING_ONLY ? "Outgoing only"
+                    : (s.regState == SipClient.RegState.REGISTERING ? "Connecting" : "Offline"));
+            labels[i] = (s.active ? "● " : "○ ") + s.label + "  [" + stateTag + "]";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("SIP Lines (Tap for Default Outbound)")
+                .setItems(labels, (d, which) -> {
+                    sipService.setActiveAccount(list.get(which).id);
+                    Toast.makeText(this, "Default: " + list.get(which).label, Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("Manage Accounts", (d, w) -> startActivity(new Intent(this, SettingsActivity.class)))
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     private void insertDigit(char d) {
@@ -1181,6 +1506,25 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
             statusDot.setBackground(circle(dotColor));
             tvStatus.setText(regDetail);
 
+            List<SipService.AccountStatus> accStatuses = sipService != null
+                    ? sipService.getAccountStatuses() : java.util.Collections.emptyList();
+            if (tvDialLineChip != null) {
+                if (accStatuses.size() > 1) {
+                    String activeLbl = "";
+                    for (SipService.AccountStatus st : accStatuses) {
+                        if (st.active) {
+                            activeLbl = st.label;
+                            break;
+                        }
+                    }
+                    if (activeLbl.isEmpty()) activeLbl = accStatuses.get(0).label;
+                    tvDialLineChip.setText("From: " + activeLbl + " ▾");
+                    tvDialLineChip.setVisibility(View.VISIBLE);
+                } else {
+                    tvDialLineChip.setVisibility(View.GONE);
+                }
+            }
+
             boolean inAnyCall = callState != SipClient.CallState.IDLE;
             idleShell.setVisibility(inAnyCall ? View.GONE : View.VISIBLE);
             callShell.setVisibility(inAnyCall ? View.VISIBLE : View.GONE);
@@ -1208,17 +1552,20 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
                 ivAvatarFallback.setVisibility(View.VISIBLE);
             }
 
+            String lineSuffix = (accStatuses.size() > 1 && sipService != null && !sipService.getActiveCallLine().isEmpty())
+                    ? (" · " + sipService.getActiveCallLine()) : "";
+
             if (callState == SipClient.CallState.RINGING_IN) {
                 incomingButtonsRow.setVisibility(View.VISIBLE);
                 activeControlsRow.setVisibility(View.GONE);
                 hangupRow.setVisibility(View.GONE);
-                tvCallBadge.setText("INCOMING SIP CALL");
+                tvCallBadge.setText("INCOMING SIP CALL" + lineSuffix);
                 tvCallTimer.setText("Ringing...");
             } else {
                 incomingButtonsRow.setVisibility(View.GONE);
                 activeControlsRow.setVisibility(View.VISIBLE);
                 hangupRow.setVisibility(View.VISIBLE);
-                tvCallBadge.setText(onHold ? "ON HOLD" : "SIP VOICE");
+                tvCallBadge.setText((onHold ? "ON HOLD" : "SIP VOICE") + lineSuffix);
 
                 stylePillToggle(ivMutePill, muted);
                 stylePillToggle(ivSpeakerPill, speaker);
@@ -1234,6 +1581,307 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
                 }
             }
         });
+    }
+
+    @Override
+    public void onSmsUpdated() {
+        runOnUiThread(() -> {
+            if (activeTab == TAB_MESSAGES) {
+                if (!activeSmsPeer.isEmpty()) {
+                    renderSmsChat();
+                } else {
+                    renderSmsThreads();
+                }
+            }
+        });
+    }
+
+    private void openSmsChat(String rawPeer) {
+        openSmsChat(rawPeer, "");
+    }
+
+    private void openSmsChat(String rawPeer, String accountId) {
+        if (rawPeer == null) return;
+        String peer = rawPeer.trim();
+        if (peer.isEmpty()) return;
+        activeSmsPeer = peer;
+        activeSmsAccountId = accountId != null ? accountId : "";
+        smsThreadsView.setVisibility(View.GONE);
+        smsChatView.setVisibility(View.VISIBLE);
+        switchTab(TAB_MESSAGES);
+    }
+
+    private void closeSmsChat() {
+        activeSmsPeer = "";
+        activeSmsAccountId = "";
+        if (etSmsInput != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(etSmsInput.getWindowToken(), 0);
+        }
+        smsChatView.setVisibility(View.GONE);
+        smsThreadsView.setVisibility(View.VISIBLE);
+        renderSmsThreads();
+    }
+
+    private void sendCurrentSms() {
+        if (activeSmsPeer.isEmpty() || etSmsInput == null) return;
+        String body = etSmsInput.getText().toString().trim();
+        if (body.isEmpty()) return;
+        if (!SipAccount.load(this).isConfigured()) {
+            startActivity(new Intent(this, SettingsActivity.class));
+            return;
+        }
+        if (sipService != null) {
+            sipService.sendSms(activeSmsAccountId, activeSmsPeer, body);
+            etSmsInput.setText("");
+            renderSmsChat();
+        }
+    }
+
+    private void renderSmsThreads() {
+        if (smsThreadsList == null) return;
+        smsThreadsList.removeAllViews();
+        List<SmsRecord> threads = SmsRecord.getThreads(this);
+        tvSmsEmpty.setVisibility(threads.isEmpty() ? View.VISIBLE : View.GONE);
+
+        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.US);
+        SimpleDateFormat dayFmt = new SimpleDateFormat("MMM d", Locale.US);
+        long now = System.currentTimeMillis();
+
+        for (final SmsRecord t : threads) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(rippleRect(BG_CANVAS));
+            row.setPadding(dp(18), dp(11), dp(14), dp(11));
+
+            String resolvedName = ContactsHelper.lookupName(this, t.peer);
+            String title = !resolvedName.isEmpty() ? resolvedName : t.peer;
+
+            TextView avatar = new TextView(this);
+            String initial = (!title.isEmpty() && Character.isLetterOrDigit(title.charAt(0)))
+                    ? title.substring(0, 1).toUpperCase(Locale.US) : "#";
+            avatar.setText(initial);
+            avatar.setTextColor(Color.WHITE);
+            avatar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            avatar.setTypeface(Typeface.DEFAULT_BOLD);
+            avatar.setGravity(Gravity.CENTER);
+            avatar.setBackground(circle(AVATAR_COLORS[Math.abs(t.peer.hashCode()) % AVATAR_COLORS.length]));
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            avLp.rightMargin = dp(14);
+            avatar.setLayoutParams(avLp);
+            row.addView(avatar);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            info.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout topLine = new LinearLayout(this);
+            topLine.setOrientation(LinearLayout.HORIZONTAL);
+            topLine.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView nameTv = new TextView(this);
+            nameTv.setText(title);
+            nameTv.setTextColor(TEXT_PRIMARY);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+            nameTv.setSingleLine(true);
+            nameTv.setEllipsize(TextUtils.TruncateAt.END);
+            nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            topLine.addView(nameTv);
+
+            TextView timeTv = new TextView(this);
+            boolean sameDay = (now - t.timestampMs) < 20L * 3600_000L;
+            timeTv.setText((sameDay ? timeFmt : dayFmt).format(new Date(t.timestampMs)));
+            timeTv.setTextColor(TEXT_MUTED);
+            timeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            timeTv.setPadding(dp(8), 0, 0, 0);
+            topLine.addView(timeTv);
+            info.addView(topLine);
+
+            TextView snipTv = new TextView(this);
+            String prefix = "";
+            if (t.outgoing) {
+                prefix = t.status == SmsRecord.STATUS_FAILED ? "Failed · " : "You: ";
+            }
+            snipTv.setText(prefix + (t.body != null ? t.body.replace('\n', ' ') : ""));
+            snipTv.setTextColor(t.status == SmsRecord.STATUS_FAILED ? HANGUP_RED : TEXT_MUTED);
+            snipTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            snipTv.setSingleLine(true);
+            snipTv.setEllipsize(TextUtils.TruncateAt.END);
+            info.addView(snipTv);
+            row.addView(info);
+
+            row.setOnClickListener(v -> openSmsChat(t.peer, t.accountId));
+            row.setOnLongClickListener(v -> {
+                new AlertDialog.Builder(this)
+                        .setTitle(title)
+                        .setItems(new String[]{"Call " + t.peer, "Delete conversation"}, (d, which) -> {
+                            if (which == 0) dialDirect(t.peer);
+                            else {
+                                SmsRecord.deleteThread(this, t.peer);
+                                renderSmsThreads();
+                            }
+                        })
+                        .show();
+                return true;
+            });
+            smsThreadsList.addView(row);
+        }
+    }
+
+    private void renderSmsChat() {
+        if (smsChatMessages == null || activeSmsPeer.isEmpty()) return;
+        smsThreadsView.setVisibility(View.GONE);
+        smsChatView.setVisibility(View.VISIBLE);
+
+        String resolved = ContactsHelper.lookupName(this, activeSmsPeer);
+        tvChatPeerName.setText(!resolved.isEmpty() ? resolved : activeSmsPeer);
+
+        List<SmsRecord> msgs = SmsRecord.getConversation(this, activeSmsPeer);
+        if (activeSmsAccountId.isEmpty()) {
+            for (int i = msgs.size() - 1; i >= 0; i--) {
+                if (!msgs.get(i).accountId.isEmpty()) {
+                    activeSmsAccountId = msgs.get(i).accountId;
+                    break;
+                }
+            }
+            if (activeSmsAccountId.isEmpty()) {
+                activeSmsAccountId = SipAccount.getActiveId(this);
+            }
+        }
+
+        List<SipService.AccountStatus> lines = sipService != null
+                ? sipService.getAccountStatuses() : java.util.Collections.emptyList();
+        if (lines.size() > 1) {
+            SipAccount chosen = SipAccount.loadById(this, activeSmsAccountId);
+            if (chosen == null) chosen = SipAccount.load(this);
+            tvChatPeerSub.setText("via " + chosen.getShortLabel() + " ▾");
+        } else {
+            tvChatPeerSub.setText(!resolved.isEmpty() ? activeSmsPeer : "SIP MESSAGE (RFC 3428)");
+        }
+
+        smsChatMessages.removeAllViews();
+        if (msgs.isEmpty()) {
+            TextView hint = new TextView(this);
+            hint.setText("Send a SIP MESSAGE to " + activeSmsPeer);
+            hint.setTextColor(TEXT_MUTED);
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0, dp(36), 0, 0);
+            smsChatMessages.addView(hint);
+            return;
+        }
+
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", Locale.US);
+        int maxBubbleW = getResources().getDisplayMetrics().widthPixels * 78 / 100;
+
+        for (SmsRecord m : msgs) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(m.outgoing ? Gravity.END : Gravity.START);
+            row.setPadding(0, dp(3), 0, dp(3));
+
+            LinearLayout bubble = new LinearLayout(this);
+            bubble.setOrientation(LinearLayout.VERTICAL);
+            bubble.setBackground(roundRect(m.outgoing ? ACCENT_PILL : BG_TONAL, 18, 0));
+            bubble.setPadding(dp(13), dp(8), dp(13), dp(7));
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            bubble.setLayoutParams(bLp);
+
+            TextView tvBody = new TextView(this);
+            tvBody.setText(m.body);
+            tvBody.setTextColor(m.outgoing ? ACCENT_ON_PILL : TEXT_PRIMARY);
+            tvBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            tvBody.setMaxWidth(maxBubbleW);
+            bubble.addView(tvBody);
+
+            TextView tvMeta = new TextView(this);
+            String ts = fmt.format(new Date(m.timestampMs));
+            if (m.outgoing) {
+                if (m.status == SmsRecord.STATUS_SENDING) ts += " · Sending…";
+                else if (m.status == SmsRecord.STATUS_SENT) ts += " · Sent";
+                else if (m.status == SmsRecord.STATUS_FAILED) {
+                    ts += " · Failed" + (m.detail != null && !m.detail.isEmpty() ? " (" + m.detail + ")" : "");
+                }
+            }
+            tvMeta.setText(ts);
+            tvMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            tvMeta.setTextColor(m.status == SmsRecord.STATUS_FAILED
+                    ? HANGUP_RED
+                    : (m.outgoing ? 0xFFB8CEEA : TEXT_MUTED));
+            tvMeta.setGravity(m.outgoing ? Gravity.END : Gravity.START);
+            tvMeta.setPadding(0, dp(3), 0, 0);
+            tvMeta.setMaxWidth(maxBubbleW);
+            bubble.addView(tvMeta);
+
+            row.addView(bubble);
+            smsChatMessages.addView(row);
+        }
+        smsChatScroll.post(() -> smsChatScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void showNewMessageDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        final EditText etTarget = new EditText(this);
+        etTarget.setHint("Number or SIP URI (e.g. 1002)");
+        etTarget.setSingleLine(true);
+        etTarget.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        form.addView(etTarget);
+
+        new AlertDialog.Builder(this)
+                .setTitle("New SIP Message")
+                .setView(form)
+                .setPositiveButton("Chat", (d, w) -> {
+                    String t = etTarget.getText().toString().trim();
+                    if (!t.isEmpty()) openSmsChat(t);
+                })
+                .setNeutralButton("Contacts", (d, w) -> showContactPickerForSms())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showContactPickerForSms() {
+        if (!contactsLoaded && !contactsLoading) loadContactsAsync(false);
+        final List<SipContact> list = new ArrayList<>(cachedContacts);
+        if (list.isEmpty()) {
+            Toast.makeText(this, "No contacts loaded yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int maxShow = Math.min(list.size(), 50);
+        String[] labels = new String[maxShow];
+        for (int i = 0; i < maxShow; i++) {
+            SipContact c = list.get(i);
+            labels[i] = c.name + " (" + c.target + ")";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Choose Contact")
+                .setItems(labels, (d, which) -> openSmsChat(list.get(which).target))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showChatLinePicker() {
+        if (sipService == null) return;
+        final List<SipService.AccountStatus> lines = sipService.getAccountStatuses();
+        if (lines.size() <= 1) return;
+        String[] labels = new String[lines.size()];
+        for (int i = 0; i < lines.size(); i++) {
+            SipService.AccountStatus s = lines.get(i);
+            labels[i] = (s.id.equals(activeSmsAccountId) ? "● " : "○ ") + s.label;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Send SIP MESSAGE from")
+                .setItems(labels, (d, which) -> {
+                    activeSmsAccountId = lines.get(which).id;
+                    renderSmsChat();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     @Override
@@ -1326,7 +1974,7 @@ public final class MainActivity extends Activity implements SipService.UiCallbac
         col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
         FrameLayout pill = new FrameLayout(this);
-        pill.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(32)));
+        pill.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(32)));
 
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);

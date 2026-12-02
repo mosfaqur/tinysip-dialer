@@ -28,27 +28,37 @@ import android.telecom.DisconnectCause;
 
 import com.tinysip.dialer.R;
 import com.tinysip.dialer.model.CallRecord;
+import com.tinysip.dialer.model.ContactsHelper;
 import com.tinysip.dialer.model.SipAccount;
+import com.tinysip.dialer.model.SmsRecord;
 import com.tinysip.dialer.sip.SipClient;
 import com.tinysip.dialer.ui.MainActivity;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Lightweight foreground service managing SIP registration, audio routing,
- * wake locks during calls, and notification actions.
+ * Lightweight foreground service managing simultaneous SIP account slots,
+ * audio routing, wake locks during calls, and notification actions.
  */
-public final class SipService extends Service implements SipClient.Listener {
+public final class SipService extends Service {
     public static final String ACTION_ANSWER = "com.tinysip.dialer.ACTION_ANSWER";
     public static final String ACTION_HANGUP = "com.tinysip.dialer.ACTION_HANGUP";
     public static final String ACTION_REGISTER = "com.tinysip.dialer.ACTION_REGISTER";
 
     private static final String CHANNEL_STATUS = "tinysip_status";
     private static final String CHANNEL_CALL = "tinysip_call";
+    private static final String CHANNEL_SMS = "tinysip_sms";
     private static final int NOTIF_ID = 1001;
+    private static final int SMS_NOTIF_BASE = 2000;
     private static final int MAX_LOG_LINES = 80;
 
     public interface UiCallback {
@@ -64,7 +74,37 @@ public final class SipService extends Service implements SipClient.Listener {
                 boolean onHold,
                 boolean speaker);
 
+        void onSmsUpdated();
+
         void onLogUpdated();
+    }
+
+    public static final class AccountStatus {
+        public final String id;
+        public final String label;
+        public final SipClient.RegState regState;
+        public final String regDetail;
+        public final boolean outgoingOnly;
+        public final boolean active;
+
+        public AccountStatus(String id, String label, SipClient.RegState regState,
+                             String regDetail, boolean outgoingOnly, boolean active) {
+            this.id = id;
+            this.label = label;
+            this.regState = regState;
+            this.regDetail = regDetail;
+            this.outgoingOnly = outgoingOnly;
+            this.active = active;
+        }
+    }
+
+    private static final class AccountSlot {
+        SipAccount account;
+        SipClient client;
+        String sig;
+        boolean retired = false;
+        SipClient.RegState regState = SipClient.RegState.UNREGISTERED;
+        String regDetail = "";
     }
 
     public final class LocalBinder extends Binder {
@@ -77,11 +117,14 @@ public final class SipService extends Service implements SipClient.Listener {
     private static volatile SipService activeInstance;
     private final ArrayDeque<String> logs = new ArrayDeque<>(MAX_LOG_LINES);
     private final SimpleDateFormat logTimeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private final Map<String, AccountSlot> slots = new LinkedHashMap<>();
 
-    private SipClient sipClient;
     private SipConnectionService.SipConnection telecomConnection;
     private boolean telecomManaged = false;
-    private SipAccount account;
+    private volatile String pendingTelecomAccountId = "";
+    private AccountSlot activeCallSlot;
+    private String activeCallLine = "";
+
     private AudioManager audioManager;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -122,6 +165,7 @@ public final class SipService extends Service implements SipClient.Listener {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TinySip:CallWake");
             wakeLock.setReferenceCounted(false);
         }
+
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wm != null) {
             int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -131,19 +175,9 @@ public final class SipService extends Service implements SipClient.Listener {
             wifiLock.setReferenceCounted(false);
         }
 
-        sipClient = new SipClient(this);
-        account = SipAccount.load(this);
-        TelecomHelper.registerPhoneAccount(this, account);
         promoteForeground(false);
         registerNetworkCallback();
-
-        if (account.isConfigured()) {
-            if (account.outgoingOnly) {
-                sipClient.setOutgoingOnly(account);
-            } else if (account.autoRegister) {
-                sipClient.startRegister(account);
-            }
-        }
+        reloadAndRegister();
     }
 
     @Override
@@ -172,8 +206,14 @@ public final class SipService extends Service implements SipClient.Listener {
         unregisterNetworkCallback();
         stopTones();
         releaseCallResources();
-        if (sipClient != null) {
-            sipClient.shutdown();
+        List<AccountSlot> toClose;
+        synchronized (slots) {
+            toClose = new ArrayList<>(slots.values());
+            slots.clear();
+            activeCallSlot = null;
+        }
+        for (AccountSlot slot : toClose) {
+            if (slot.client != null) slot.client.shutdown();
         }
         super.onDestroy();
     }
@@ -183,46 +223,153 @@ public final class SipService extends Service implements SipClient.Listener {
         notifyUi();
     }
 
-    public void reloadAndRegister() {
-        account = SipAccount.load(this);
-        TelecomHelper.registerPhoneAccount(this, account);
-        if (account.isConfigured()) {
-            if (account.outgoingOnly) {
-                sipClient.setOutgoingOnly(account);
-            } else {
-                sipClient.startRegister(account);
+    public List<AccountStatus> getAccountStatuses() {
+        String activeId = SipAccount.getActiveId(this);
+        List<AccountStatus> out = new ArrayList<>();
+        synchronized (slots) {
+            for (AccountSlot s : slots.values()) {
+                out.add(new AccountStatus(
+                        s.account.id,
+                        s.account.getShortLabel(),
+                        s.regState,
+                        s.regDetail,
+                        s.account.outgoingOnly,
+                        s.account.id.equals(activeId)));
             }
-        } else {
-            regState = SipClient.RegState.UNREGISTERED;
-            regDetail = "Account not configured";
-            notifyUi();
-            updateNotification();
         }
+        return out;
+    }
+
+    public String getActiveCallLine() {
+        return activeCallLine;
+    }
+
+    public void setActiveAccount(String accountId) {
+        if (accountId == null || accountId.isEmpty()) return;
+        SipAccount.setActiveId(this, accountId);
+        TelecomHelper.registerPhoneAccount(this, SipAccount.load(this));
+        recomputeSummaryStatus();
+        notifyUi();
+        updateNotification();
+    }
+
+    public void reloadAndRegister() {
+        List<SipAccount> all = SipAccount.loadAll(this);
+        Map<String, SipAccount> desired = new LinkedHashMap<>();
+        for (SipAccount a : all) {
+            if (a.enabled && a.isConfigured()) {
+                desired.put(a.id, a);
+            }
+        }
+
+        List<AccountSlot> toShutdown = new ArrayList<>();
+        Map<AccountSlot, SipAccount> toStart = new LinkedHashMap<>();
+
+        synchronized (slots) {
+            Iterator<Map.Entry<String, AccountSlot>> it = slots.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, AccountSlot> e = it.next();
+                SipAccount nextAcc = desired.get(e.getKey());
+                AccountSlot existing = e.getValue();
+                if (nextAcc == null || !nextAcc.signature().equals(existing.sig)) {
+                    it.remove();
+                    if (existing == activeCallSlot && callState != SipClient.CallState.IDLE) {
+                        existing.retired = true;
+                    } else {
+                        toShutdown.add(existing);
+                    }
+                }
+            }
+
+            Map<String, AccountSlot> reordered = new LinkedHashMap<>();
+            for (SipAccount a : desired.values()) {
+                AccountSlot slot = slots.get(a.id);
+                if (slot == null) {
+                    slot = createSlotLocked(a);
+                    toStart.put(slot, a);
+                } else {
+                    slot.account = a;
+                    if (slot.regState == SipClient.RegState.UNREGISTERED
+                            || slot.regState == SipClient.RegState.ERROR) {
+                        toStart.put(slot, a);
+                    }
+                }
+                reordered.put(a.id, slot);
+            }
+            slots.clear();
+            slots.putAll(reordered);
+        }
+
+        for (AccountSlot old : toShutdown) {
+            if (old.client != null) old.client.shutdown();
+        }
+        for (Map.Entry<AccountSlot, SipAccount> entry : toStart.entrySet()) {
+            startSlot(entry.getKey(), entry.getValue());
+        }
+
+        TelecomHelper.registerPhoneAccount(this, SipAccount.load(this));
+        recomputeSummaryStatus();
+        notifyUi();
+        updateNotification();
     }
 
     public void unregister() {
-        sipClient.unregister();
+        List<AccountSlot> current;
+        synchronized (slots) {
+            current = new ArrayList<>(slots.values());
+        }
+        for (AccountSlot s : current) {
+            if (s.client != null) s.client.unregister();
+        }
+    }
+
+    public void registerAccount(String accountId) {
+        AccountSlot slot;
+        synchronized (slots) {
+            slot = slots.get(accountId);
+        }
+        if (slot != null && slot.client != null) {
+            if (slot.account.outgoingOnly) slot.client.setOutgoingOnly(slot.account);
+            else slot.client.startRegister(slot.account);
+        }
+    }
+
+    public void unregisterAccount(String accountId) {
+        AccountSlot slot;
+        synchronized (slots) {
+            slot = slots.get(accountId);
+        }
+        if (slot != null && slot.client != null) {
+            slot.client.unregister();
+        }
     }
 
     public void makeCall(String target) {
-        account = SipAccount.load(this);
-        if (!account.isConfigured()) {
+        makeCall(SipAccount.getActiveId(this), target);
+    }
+
+    public void makeCall(String accountId, String target) {
+        SipAccount acc = resolveAccount(accountId);
+        if (acc == null || !acc.isConfigured()) {
             callDetail = "Configure SIP account first";
             notifyUi();
             return;
         }
+        pendingTelecomAccountId = acc.id;
         if (TelecomHelper.placeCall(this, target)) {
             return;
         }
         telecomManaged = false;
         telecomConnection = null;
-        startInternalOutgoingCall(target);
+        startInternalOutgoingCall(acc.id, target);
     }
 
     public void attachTelecomOutgoing(SipConnectionService.SipConnection conn, String target) {
         this.telecomConnection = conn;
         this.telecomManaged = true;
-        startInternalOutgoingCall(target);
+        String chosenId = pendingTelecomAccountId;
+        pendingTelecomAccountId = "";
+        startInternalOutgoingCall(chosenId, target);
     }
 
     public void attachTelecomIncoming(SipConnectionService.SipConnection conn) {
@@ -239,19 +386,21 @@ public final class SipService extends Service implements SipClient.Listener {
 
     public void setHoldFromTelecom(boolean hold) {
         onHold = hold;
-        sipClient.setHold(onHold);
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.setHold(onHold);
         notifyUi();
     }
 
     public void onTelecomMuteChanged(boolean isMuted) {
         muted = isMuted;
-        sipClient.setMuted(muted);
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.setMuted(muted);
         notifyUi();
     }
 
-    private void startInternalOutgoingCall(String target) {
-        account = SipAccount.load(this);
-        if (!account.isConfigured()) {
+    private void startInternalOutgoingCall(String accountId, String target) {
+        SipAccount acc = resolveAccount(accountId);
+        if (acc == null || !acc.isConfigured()) {
             if (telecomConnection != null) {
                 telecomConnection.closeWithCause(DisconnectCause.ERROR, "Account not configured");
                 telecomConnection = null;
@@ -259,35 +408,42 @@ public final class SipService extends Service implements SipClient.Listener {
             }
             return;
         }
+        AccountSlot slot = ensureSlotForAccount(acc);
+        activeCallSlot = slot;
+        activeCallLine = acc.getShortLabel();
         muted = false;
         onHold = false;
         speaker = false;
         callWasIncoming = false;
         callConnectedSinceMs = 0L;
         promoteForeground(true);
-        sipClient.makeCall(account, target);
+        slot.client.makeCall(acc, target);
     }
 
     public void answerCall() {
         stopTones();
         promoteForeground(true);
-        sipClient.answerCall();
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.answerCall();
     }
 
     public void hangup() {
         stopTones();
-        sipClient.hangup();
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.hangup();
     }
 
     public void toggleMute() {
         muted = !muted;
-        sipClient.setMuted(muted);
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.setMuted(muted);
         notifyUi();
     }
 
     public void toggleHold() {
         onHold = !onHold;
-        sipClient.setHold(onHold);
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.setHold(onHold);
         notifyUi();
     }
 
@@ -300,7 +456,40 @@ public final class SipService extends Service implements SipClient.Listener {
     }
 
     public void sendDtmf(char digit) {
-        sipClient.sendDtmf(digit);
+        AccountSlot slot = activeCallSlot;
+        if (slot != null && slot.client != null) slot.client.sendDtmf(digit);
+    }
+
+    public void sendSms(String rawTarget, String body) {
+        sendSms(SipAccount.getActiveId(this), rawTarget, body);
+    }
+
+    public void sendSms(String accountId, String rawTarget, String body) {
+        SipAccount acc = resolveAccount(accountId);
+        long id = SmsRecord.nextId();
+        String peer = normalizeSmsPeer(rawTarget, acc);
+        String accId = acc != null ? acc.id : "";
+        SmsRecord rec = new SmsRecord(id, peer, body, true, System.currentTimeMillis(),
+                SmsRecord.STATUS_SENDING, "Sending...", accId);
+        SmsRecord.add(this, rec);
+        if (uiCallback != null) uiCallback.onSmsUpdated();
+        if (acc == null || !acc.isConfigured()) {
+            onSmsStatusChanged(id, false, "Configure SIP account first");
+            return;
+        }
+        AccountSlot slot = ensureSlotForAccount(acc);
+        slot.client.sendSms(acc, id, rawTarget, body);
+    }
+
+    private static String normalizeSmsPeer(String raw, SipAccount acc) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.startsWith("sip:") || s.startsWith("sips:")) {
+            s = s.substring(s.indexOf(':') + 1);
+        }
+        if (!s.contains("@") && acc != null && !acc.server.isEmpty()) {
+            return s + "@" + acc.server;
+        }
+        return s;
     }
 
     public String getLogsText() {
@@ -320,19 +509,147 @@ public final class SipService extends Service implements SipClient.Listener {
         if (uiCallback != null) uiCallback.onLogUpdated();
     }
 
-    // --- SipClient.Listener ---
+    // --- Slot Lifecycle & Callbacks ---
 
-    @Override
-    public void onRegistrationChanged(SipClient.RegState state, String detail) {
-        this.regState = state;
-        this.regDetail = detail != null ? detail : "";
+    private SipAccount resolveAccount(String accountId) {
+        if (accountId != null && !accountId.isEmpty()) {
+            SipAccount match = SipAccount.loadById(this, accountId);
+            if (match != null && match.isConfigured()) return match;
+        }
+        SipAccount def = SipAccount.load(this);
+        return def.isConfigured() ? def : null;
+    }
+
+    private AccountSlot createSlotLocked(SipAccount acc) {
+        final AccountSlot slot = new AccountSlot();
+        slot.account = acc;
+        slot.sig = acc.signature();
+        slot.regState = acc.outgoingOnly ? SipClient.RegState.OUTGOING_ONLY : SipClient.RegState.UNREGISTERED;
+        slot.regDetail = acc.outgoingOnly ? ("Outgoing only · " + acc.getShortLabel()) : acc.getShortLabel();
+        slot.client = new SipClient(new SipClient.Listener() {
+            @Override
+            public void onRegistrationChanged(SipClient.RegState state, String detail) {
+                onSlotRegistrationChanged(slot, state, detail);
+            }
+
+            @Override
+            public void onCallStateChanged(SipClient.CallState state, String pd, String pu, String detail) {
+                onSlotCallStateChanged(slot, state, pd, pu, detail);
+            }
+
+            @Override
+            public void onSmsReceived(String peerDisplay, String peerUri, String body) {
+                onSlotSmsReceived(slot, peerDisplay, peerUri, body);
+            }
+
+            @Override
+            public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {
+                SipService.this.onSmsStatusChanged(smsId, delivered, detail);
+            }
+
+            @Override
+            public void onLog(String line) {
+                onSlotLog(slot, line);
+            }
+        });
+        return slot;
+    }
+
+    private AccountSlot ensureSlotForAccount(SipAccount acc) {
+        AccountSlot created = null;
+        synchronized (slots) {
+            AccountSlot existing = slots.get(acc.id);
+            if (existing != null) return existing;
+            created = createSlotLocked(acc);
+            slots.put(acc.id, created);
+        }
+        if (created.account.outgoingOnly) {
+            created.client.setOutgoingOnly(created.account);
+        }
+        return created;
+    }
+
+    private void startSlot(AccountSlot slot, SipAccount acc) {
+        if (acc.outgoingOnly) {
+            slot.client.setOutgoingOnly(acc);
+        } else if (acc.autoRegister) {
+            slot.client.startRegister(acc);
+        } else {
+            onSlotRegistrationChanged(slot, SipClient.RegState.UNREGISTERED,
+                    acc.getShortLabel() + " (Tap to register)");
+        }
+    }
+
+    private void onSlotRegistrationChanged(AccountSlot slot, SipClient.RegState state, String detail) {
+        slot.regState = state;
+        slot.regDetail = detail != null ? detail : "";
+        recomputeSummaryStatus();
         notifyUi();
         updateNotification();
     }
 
-    @Override
-    public void onCallStateChanged(SipClient.CallState state, String peerDisplay, String peerUri, String detail) {
+    private void recomputeSummaryStatus() {
+        List<AccountSlot> list;
+        synchronized (slots) {
+            list = new ArrayList<>(slots.values());
+        }
+        if (list.isEmpty()) {
+            regState = SipClient.RegState.UNREGISTERED;
+            regDetail = "Not configured";
+            return;
+        }
+        String activeId = SipAccount.getActiveId(this);
+        AccountSlot primary = list.get(0);
+        for (AccountSlot s : list) {
+            if (s.account.id.equals(activeId)) {
+                primary = s;
+                break;
+            }
+        }
+        if (list.size() == 1) {
+            regState = primary.regState;
+            regDetail = primary.regDetail;
+            return;
+        }
+
+        int readyCount = 0;
+        boolean anyReg = false;
+        boolean anyIng = false;
+        for (AccountSlot s : list) {
+            if (s.regState == SipClient.RegState.REGISTERED) {
+                readyCount++;
+                anyReg = true;
+            } else if (s.regState == SipClient.RegState.OUTGOING_ONLY) {
+                readyCount++;
+            } else if (s.regState == SipClient.RegState.REGISTERING) {
+                anyIng = true;
+            }
+        }
+        if (primary.regState == SipClient.RegState.REGISTERED || anyReg) {
+            regState = primary.regState == SipClient.RegState.REGISTERED
+                    ? SipClient.RegState.REGISTERED
+                    : (anyIng ? SipClient.RegState.REGISTERING : SipClient.RegState.REGISTERED);
+        } else if (anyIng) {
+            regState = SipClient.RegState.REGISTERING;
+        } else {
+            regState = primary.regState;
+        }
+        regDetail = primary.account.getShortLabel() + " (" + readyCount + "/" + list.size() + ")";
+    }
+
+    private void onSlotCallStateChanged(AccountSlot slot, SipClient.CallState state,
+                                        String peerDisplay, String peerUri, String detail) {
+        if (activeCallSlot != null && activeCallSlot != slot && callState != SipClient.CallState.IDLE) {
+            if (state == SipClient.CallState.RINGING_IN && slot.client != null) {
+                onSlotLog(slot, "Rejected incoming call: busy on " + activeCallLine);
+                slot.client.hangup();
+            }
+            return;
+        }
+
         SipClient.CallState prev = this.callState;
+        activeCallSlot = slot;
+        activeCallLine = slot.account.getShortLabel();
         this.callState = state;
         if (peerDisplay != null && !peerDisplay.isEmpty()) this.peerDisplay = peerDisplay;
         if (peerUri != null && !peerUri.isEmpty()) this.peerUri = peerUri;
@@ -395,15 +712,75 @@ public final class SipService extends Service implements SipClient.Listener {
             speaker = false;
             releaseCallResources();
             promoteForeground(false);
+            activeCallSlot = null;
+            activeCallLine = "";
+            if (slot.retired && slot.client != null) {
+                slot.client.shutdown();
+            }
         }
 
         notifyUi();
         updateNotification();
     }
 
-    @Override
-    public void onLog(String line) {
-        String entry = logTimeFmt.format(new Date()) + " " + line;
+    private void onSlotSmsReceived(AccountSlot slot, String peerDisplay, String peerUri, String body) {
+        String peer = (peerUri != null && !peerUri.isEmpty()) ? peerUri : peerDisplay;
+        SmsRecord rec = new SmsRecord(SmsRecord.nextId(), peer, body, false,
+                System.currentTimeMillis(), SmsRecord.STATUS_RECEIVED, "", slot.account.id);
+        SmsRecord.add(this, rec);
+        if (uiCallback != null) uiCallback.onSmsUpdated();
+        showIncomingSmsNotification(rec.peer, peerDisplay, body, slot.account);
+    }
+
+    private void onSmsStatusChanged(long smsId, boolean delivered, String detail) {
+        SmsRecord.updateStatus(this, smsId,
+                delivered ? SmsRecord.STATUS_SENT : SmsRecord.STATUS_FAILED, detail);
+        if (uiCallback != null) uiCallback.onSmsUpdated();
+    }
+
+    private void showIncomingSmsNotification(String peer, String peerDisplay, String body, SipAccount acc) {
+        if (notificationManager == null) return;
+        String resolved = ContactsHelper.lookupName(this, peer);
+        String title = !resolved.isEmpty() ? resolved
+                : ((peerDisplay != null && !peerDisplay.isEmpty()) ? peerDisplay : peer);
+        int slotCount;
+        synchronized (slots) {
+            slotCount = slots.size();
+        }
+        if (slotCount > 1 && acc != null) {
+            title += " · " + acc.username;
+        }
+
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.putExtra(MainActivity.EXTRA_SMS_PEER, peer);
+        if (acc != null) {
+            openIntent.putExtra(MainActivity.EXTRA_SMS_ACCOUNT_ID, acc.id);
+        }
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT |
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        PendingIntent pi = PendingIntent.getActivity(this, Math.abs(peer.hashCode()), openIntent, piFlags);
+
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_SMS)
+                : new Notification.Builder(this);
+        b.setSmallIcon(R.drawable.ic_chat)
+         .setContentTitle(title)
+         .setContentText(body)
+         .setContentIntent(pi)
+         .setAutoCancel(true);
+        notificationManager.notify(SMS_NOTIF_BASE + (Math.abs(peer.hashCode()) % 500), b.build());
+    }
+
+    private void onSlotLog(AccountSlot slot, String line) {
+        int slotCount;
+        synchronized (slots) {
+            slotCount = slots.size();
+        }
+        String prefix = (slotCount > 1 && slot != null && slot.account != null)
+                ? ("[" + slot.account.username + "] ")
+                : "";
+        String entry = logTimeFmt.format(new Date()) + " " + prefix + line;
         synchronized (logs) {
             if (logs.size() >= MAX_LOG_LINES) {
                 logs.removeFirst();
@@ -438,7 +815,6 @@ public final class SipService extends Service implements SipClient.Listener {
             wifiLock.acquire();
         }
         if (telecomManaged) {
-            // Telecom / InCallUI owns AudioManager mode, focus, and route
             return;
         }
         if (audioManager != null) {
@@ -550,7 +926,7 @@ public final class SipService extends Service implements SipClient.Listener {
         String title;
         String text;
         if (callState == SipClient.CallState.RINGING_IN) {
-            title = "Incoming SIP Call";
+            title = "Incoming SIP Call" + (!activeCallLine.isEmpty() ? " · " + activeCallLine : "");
             text = peerDisplay;
         } else if (callState == SipClient.CallState.IN_CALL) {
             title = "In Call: " + peerDisplay;
@@ -600,10 +976,20 @@ public final class SipService extends Service implements SipClient.Listener {
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                SipAccount acc = account;
-                if (acc != null && acc.isConfigured() && acc.autoRegister && !acc.outgoingOnly
-                        && (regState == SipClient.RegState.ERROR || regState == SipClient.RegState.UNREGISTERED)) {
-                    sipClient.startRegister(acc);
+                List<AccountSlot> toRecover = new ArrayList<>();
+                synchronized (slots) {
+                    for (AccountSlot s : slots.values()) {
+                        SipAccount acc = s.account;
+                        if (acc != null && acc.enabled && acc.isConfigured()
+                                && acc.autoRegister && !acc.outgoingOnly
+                                && (s.regState == SipClient.RegState.ERROR
+                                || s.regState == SipClient.RegState.UNREGISTERED)) {
+                            toRecover.add(s);
+                        }
+                    }
+                }
+                for (AccountSlot s : toRecover) {
+                    s.client.startRegister(s.account);
                 }
             }
         };
@@ -635,5 +1021,9 @@ public final class SipService extends Service implements SipClient.Listener {
                 CHANNEL_CALL, "Active & Incoming Calls", NotificationManager.IMPORTANCE_HIGH);
         callCh.setSound(null, null);
         notificationManager.createNotificationChannel(callCh);
+
+        NotificationChannel smsCh = new NotificationChannel(
+                CHANNEL_SMS, "SIP Messages", NotificationManager.IMPORTANCE_HIGH);
+        notificationManager.createNotificationChannel(smsCh);
     }
 }

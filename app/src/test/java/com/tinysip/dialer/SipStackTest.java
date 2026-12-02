@@ -42,6 +42,8 @@ public final class SipStackTest {
         testSipClientUdpLoopback();
         testSipClientTcpIncomingCall();
         testOutgoingOnlyCall();
+        testSipMessageLoopback();
+        testTwoSimultaneousSipAccounts();
         System.out.println("ALL " + passed + " ASSERTIONS PASSED");
     }
 
@@ -199,6 +201,12 @@ public final class SipStackTest {
             }
 
             @Override
+            public void onSmsReceived(String peerDisplay, String peerUri, String body) {}
+
+            @Override
+            public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {}
+
+            @Override
             public void onLog(String line) {}
         });
 
@@ -334,6 +342,12 @@ public final class SipStackTest {
             }
 
             @Override
+            public void onSmsReceived(String peerDisplay, String peerUri, String body) {}
+
+            @Override
+            public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {}
+
+            @Override
             public void onLog(String line) {}
         });
 
@@ -420,6 +434,12 @@ public final class SipStackTest {
             }
 
             @Override
+            public void onSmsReceived(String peerDisplay, String peerUri, String body) {}
+
+            @Override
+            public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {}
+
+            @Override
             public void onLog(String line) {}
         });
 
@@ -442,6 +462,255 @@ public final class SipStackTest {
 
         client.shutdown();
         server.close();
+    }
+
+    private static void testSipMessageLoopback() throws Exception {
+        DatagramSocket server = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        int serverPort = server.getLocalPort();
+
+        AtomicBoolean msgAuthed = new AtomicBoolean(false);
+        AtomicReference<String> outboundBody = new AtomicReference<>("");
+        CountDownLatch gotClient200 = new CountDownLatch(1);
+        AtomicReference<InetAddress> cliAddr = new AtomicReference<>();
+        AtomicInteger cliPort = new AtomicInteger(0);
+
+        Thread srv = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            try {
+                while (!server.isClosed()) {
+                    server.receive(pkt);
+                    String raw = new String(buf, 0, pkt.getLength(), StandardCharsets.UTF_8);
+                    SipMessage msg = SipMessage.parse(raw);
+                    if (msg == null) continue;
+                    if (msg.isRequest) {
+                        cliAddr.set(pkt.getAddress());
+                        cliPort.set(pkt.getPort());
+                        if ("REGISTER".equals(msg.method)) {
+                            SipMessage ok = SipMessage.newResponse(200, "OK");
+                            copyDialogHeaders(msg, ok, "smstag");
+                            ok.setHeader("Expires", "300");
+                            byte[] out = ok.toBytes();
+                            server.send(new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort()));
+                        } else if ("MESSAGE".equals(msg.method)) {
+                            SipMessage resp;
+                            if (msg.getHeader("authorization") == null) {
+                                resp = SipMessage.newResponse(401, "Unauthorized");
+                                resp.setHeader("WWW-Authenticate", "Digest realm=\"sms\", nonce=\"s1\", algorithm=MD5");
+                            } else {
+                                msgAuthed.set(true);
+                                outboundBody.set(msg.body);
+                                resp = SipMessage.newResponse(200, "OK");
+                            }
+                            copyDialogHeaders(msg, resp, "smstag");
+                            byte[] out = resp.toBytes();
+                            server.send(new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort()));
+                        }
+                    } else if ("MESSAGE".equals(msg.getCSeqMethod()) && msg.statusCode == 200) {
+                        gotClient200.countDown();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "MockSmsServer");
+        srv.setDaemon(true);
+        srv.start();
+
+        CountDownLatch regLatch = new CountDownLatch(1);
+        CountDownLatch sentLatch = new CountDownLatch(1);
+        CountDownLatch recvLatch = new CountDownLatch(1);
+        AtomicBoolean smsDelivered = new AtomicBoolean(false);
+        AtomicReference<String> recvPeer = new AtomicReference<>("");
+        AtomicReference<String> recvBody = new AtomicReference<>("");
+
+        SipClient client = new SipClient(new SipClient.Listener() {
+            @Override
+            public void onRegistrationChanged(SipClient.RegState state, String detail) {
+                if (state == SipClient.RegState.REGISTERED) regLatch.countDown();
+            }
+
+            @Override
+            public void onCallStateChanged(SipClient.CallState state, String pd, String pu, String detail) {}
+
+            @Override
+            public void onSmsReceived(String peerDisplay, String peerUri, String body) {
+                recvPeer.set(peerDisplay);
+                recvBody.set(body);
+                recvLatch.countDown();
+            }
+
+            @Override
+            public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {
+                if (smsId == 42L) {
+                    smsDelivered.set(delivered);
+                    sentLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onLog(String line) {}
+        });
+
+        SipAccount acc = new SipAccount();
+        acc.server = "127.0.0.1";
+        acc.port = serverPort;
+        acc.transport = SipAccount.TRANSPORT_UDP;
+        acc.username = "1001";
+        acc.password = "pw";
+        acc.keepAliveSec = 0;
+
+        client.startRegister(acc);
+        check(regLatch.await(5, TimeUnit.SECONDS), "SMS client registered");
+
+        client.sendSms(acc, 42L, "1002", "Hello SIP SMS!");
+        check(sentLatch.await(5, TimeUnit.SECONDS), "Outbound MESSAGE status callback received");
+        check(msgAuthed.get(), "Outbound MESSAGE authenticated via 401 Digest");
+        check(smsDelivered.get(), "Outbound MESSAGE delivered (200 OK)");
+        check("Hello SIP SMS!".equals(outboundBody.get()), "Outbound MESSAGE body preserved");
+
+        SipMessage inc = SipMessage.newRequest("MESSAGE", "sip:1001@127.0.0.1");
+        inc.addHeader("Via", "SIP/2.0/UDP 127.0.0.1:" + serverPort + ";branch=z9hG4bKsms1");
+        inc.setHeader("From", "\"Alice\" <sip:2002@127.0.0.1>;tag=al1");
+        inc.setHeader("To", "<sip:1001@127.0.0.1>");
+        inc.setHeader("Call-ID", "sms-inc-1@127.0.0.1");
+        inc.setHeader("CSeq", "1 MESSAGE");
+        inc.setHeader("Content-Type", "text/plain; charset=utf-8");
+        inc.body = "Hi back over SIP!";
+        byte[] incBytes = inc.toBytes();
+        server.send(new DatagramPacket(incBytes, incBytes.length, cliAddr.get(), cliPort.get()));
+
+        check(recvLatch.await(5, TimeUnit.SECONDS), "Inbound MESSAGE received by SipClient");
+        check(gotClient200.await(5, TimeUnit.SECONDS), "SipClient replied 200 OK to inbound MESSAGE");
+        check("Hi back over SIP!".equals(recvBody.get()), "Inbound MESSAGE body decoded");
+
+        client.shutdown();
+        server.close();
+    }
+
+    private static void testTwoSimultaneousSipAccounts() throws Exception {
+        DatagramSocket srvA = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        DatagramSocket srvB = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        int portA = srvA.getLocalPort();
+        int portB = srvB.getLocalPort();
+
+        Thread tA = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            try {
+                while (!srvA.isClosed()) {
+                    srvA.receive(pkt);
+                    SipMessage req = SipMessage.parse(new String(buf, 0, pkt.getLength(), StandardCharsets.UTF_8));
+                    if (req == null || !req.isRequest) continue;
+                    SipMessage resp = null;
+                    if ("REGISTER".equals(req.method) || "BYE".equals(req.method)) {
+                        resp = SipMessage.newResponse(200, "OK");
+                        if ("REGISTER".equals(req.method)) resp.setHeader("Expires", "300");
+                    } else if ("INVITE".equals(req.method)) {
+                        resp = SipMessage.newResponse(200, "OK");
+                        resp.setHeader("Contact", "<sip:9001@127.0.0.1:" + portA + ">");
+                        resp.setHeader("Content-Type", "application/sdp");
+                        resp.body = Sdp.buildAnswer("127.0.0.1", 49400, 0, 101, "sendrecv");
+                    }
+                    if (resp != null) {
+                        copyDialogHeaders(req, resp, "tagA");
+                        byte[] out = resp.toBytes();
+                        srvA.send(new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort()));
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "MockSrvA");
+        tA.setDaemon(true);
+        tA.start();
+
+        Thread tB = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            try {
+                while (!srvB.isClosed()) {
+                    srvB.receive(pkt);
+                    SipMessage req = SipMessage.parse(new String(buf, 0, pkt.getLength(), StandardCharsets.UTF_8));
+                    if (req == null || !req.isRequest) continue;
+                    if ("REGISTER".equals(req.method) || "MESSAGE".equals(req.method)) {
+                        SipMessage resp = SipMessage.newResponse(200, "OK");
+                        if ("REGISTER".equals(req.method)) resp.setHeader("Expires", "300");
+                        copyDialogHeaders(req, resp, "tagB");
+                        byte[] out = resp.toBytes();
+                        srvB.send(new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort()));
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "MockSrvB");
+        tB.setDaemon(true);
+        tB.start();
+
+        CountDownLatch regA = new CountDownLatch(1);
+        CountDownLatch regB = new CountDownLatch(1);
+        CountDownLatch callA = new CountDownLatch(1);
+        CountDownLatch smsB = new CountDownLatch(1);
+        AtomicBoolean smsOkB = new AtomicBoolean(false);
+
+        SipClient clientA = new SipClient(new SipClient.Listener() {
+            @Override public void onRegistrationChanged(SipClient.RegState state, String detail) {
+                if (state == SipClient.RegState.REGISTERED) regA.countDown();
+            }
+            @Override public void onCallStateChanged(SipClient.CallState state, String pd, String pu, String detail) {
+                if (state == SipClient.CallState.IN_CALL) callA.countDown();
+            }
+            @Override public void onSmsReceived(String pd, String pu, String body) {}
+            @Override public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {}
+            @Override public void onLog(String line) {}
+        });
+
+        SipClient clientB = new SipClient(new SipClient.Listener() {
+            @Override public void onRegistrationChanged(SipClient.RegState state, String detail) {
+                if (state == SipClient.RegState.REGISTERED) regB.countDown();
+            }
+            @Override public void onCallStateChanged(SipClient.CallState state, String pd, String pu, String detail) {}
+            @Override public void onSmsReceived(String pd, String pu, String body) {}
+            @Override public void onSmsStatusChanged(long smsId, boolean delivered, String detail) {
+                if (smsId == 99L) {
+                    smsOkB.set(delivered);
+                    smsB.countDown();
+                }
+            }
+            @Override public void onLog(String line) {}
+        });
+
+        SipAccount accA = new SipAccount();
+        accA.id = "acc_1";
+        accA.server = "127.0.0.1";
+        accA.port = portA;
+        accA.transport = SipAccount.TRANSPORT_UDP;
+        accA.username = "1001";
+        accA.password = "pwA";
+        accA.keepAliveSec = 0;
+
+        SipAccount accB = new SipAccount();
+        accB.id = "acc_2";
+        accB.server = "127.0.0.1";
+        accB.port = portB;
+        accB.transport = SipAccount.TRANSPORT_UDP;
+        accB.username = "2001";
+        accB.password = "pwB";
+        accB.keepAliveSec = 0;
+
+        clientA.startRegister(accA);
+        clientB.startRegister(accB);
+        check(regA.await(5, TimeUnit.SECONDS), "Account 1 registered concurrently");
+        check(regB.await(5, TimeUnit.SECONDS), "Account 2 registered concurrently");
+
+        clientA.makeCall(accA, "9001");
+        clientB.sendSms(accB, 99L, "9002", "Concurrent line 2 SMS");
+        check(callA.await(5, TimeUnit.SECONDS), "Account 1 call active while Account 2 registered");
+        check(smsB.await(5, TimeUnit.SECONDS) && smsOkB.get(), "Account 2 SMS sent while Account 1 in call");
+
+        clientA.hangup();
+        clientA.shutdown();
+        clientB.shutdown();
+        srvA.close();
+        srvB.close();
     }
 
     private static void copyDialogHeaders(SipMessage req, SipMessage res, String toTag) {
