@@ -4,13 +4,13 @@ An ultra-lightweight, native Android SIP dialer (~106 KB APK) built purely on An
 
 ## Snapshots
 
-| Keypad | SIP URI Keyboard | Contacts |
+| Keypad | SIP Messages (RFC 3428) | SIP Accounts |
 | :---: | :---: | :---: |
-| ![Keypad](docs/screenshots/dialpad.png) | ![URI Input](docs/screenshots/keyboard_uri.png) | ![Contacts](docs/screenshots/contacts.png) |
+| ![Keypad](docs/screenshots/dialpad.png) | ![SIP Messages](docs/screenshots/messages.png) | ![SIP Accounts](docs/screenshots/accounts.png) |
 
-| Recents | SIP Account Settings |
-| :---: | :---: |
-| ![Recents](docs/screenshots/recents.png) | ![Settings](docs/screenshots/settings.png) |
+| Contacts | Recents | Account Settings |
+| :---: | :---: | :---: |
+| ![Contacts](docs/screenshots/contacts.png) | ![Recents](docs/screenshots/recents.png) | ![Account Settings](docs/screenshots/settings.png) |
 
 ## Highlights
 
@@ -24,6 +24,10 @@ An ultra-lightweight, native Android SIP dialer (~106 KB APK) built purely on An
 - **NAT & Network Resilience**: `Via` `received`/`rport` detection, optional RFC 5389 **STUN** discovery, configurable CRLF keep-alive, and `ConnectivityManager.NetworkCallback` auto-registration.
 - **Google Pixel Material You UI + Contacts**: Tonal pill T9 dialpad, `sip:`/`sips:` intent support, synced device phonebook (`ContactsContract`) + local SIP contacts (`ListView` with `ViewHolder` recycling), SMS chat threads (`Messages` tab), recent call history, and an in-app SIP traffic log viewer.
 - **Stock Phone Dialer Bridge**: Optional `TelecomManager` + `ConnectionService` (`CallProvider`) integration for routing calls through Android's native InCallUI.
+
+## Download
+
+Prebuilt signed APKs (`v1.1.0`, ~106 KB) are available on [GitHub Releases](https://github.com/mosfaqur/tinysip-dialer/releases/latest).
 
 ## Quick Build & Install
 
